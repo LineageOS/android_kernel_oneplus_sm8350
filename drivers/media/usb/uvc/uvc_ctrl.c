@@ -20,6 +20,8 @@
 #include <linux/atomic.h>
 #include <media/v4l2-ctrls.h>
 
+#include <media/v4l2-uvc.h>
+
 #include "uvcvideo.h"
 
 #define UVC_CTRL_DATA_CURRENT	0
