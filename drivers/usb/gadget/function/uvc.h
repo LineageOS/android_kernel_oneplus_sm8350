@@ -9,6 +9,7 @@
 #ifndef _UVC_GADGET_H_
 #define _UVC_GADGET_H_
 
+#include <linux/kref.h>
 #include <linux/list.h>
 #include <linux/mutex.h>
 #include <linux/spinlock.h>
@@ -116,6 +117,8 @@ struct uvc_device {
 	enum uvc_state state;
 	struct usb_function func;
 	struct uvc_video video;
+	struct kref ref;	/* function + registered video node */
+	bool vdev_ref_held;
 	struct completion *vdev_release_done;
 	struct mutex lock;	/* protects func_unbound and func_connected */
 	bool func_unbound;

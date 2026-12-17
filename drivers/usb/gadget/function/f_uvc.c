@@ -419,13 +419,34 @@ static ssize_t function_name_show(struct device *dev,
 
 static DEVICE_ATTR_RO(function_name);
 
+static void uvc_release(struct kref *ref)
+{
+	kfree(container_of(ref, struct uvc_device, ref));
+}
+
 static void uvc_vdev_release(struct video_device *vdev)
 {
 	struct uvc_device *uvc = video_get_drvdata(vdev);
+	bool put;
 
+	/*
+	 * Clear vdev_ref_held under the lock that uvc_function_bind() checks
+	 * it with: a bind that sees it clear may reuse the video_device.
+	 */
+	mutex_lock(&uvc->lock);
 	/* Signal uvc_unbind() that the video device has been released */
 	if (uvc->vdev_release_done)
 		complete(uvc->vdev_release_done);
+	put = uvc->vdev_ref_held;
+	uvc->vdev_ref_held = false;
+	mutex_unlock(&uvc->lock);
+
+	/*
+	 * Last access to uvc from the node: this may be a release that runs
+	 * after uvc_unbind() gave up waiting, so uvc must stay valid until here.
+	 */
+	if (put)
+		kref_put(&uvc->ref, uvc_release);
 }
 
 static int
@@ -450,6 +471,10 @@ uvc_register_video(struct uvc_device *uvc)
 	ret = video_register_device(&uvc->vdev, VFL_TYPE_GRABBER, -1);
 	if (ret < 0)
 		return ret;
+
+	/* dropped by uvc_vdev_release(), which runs once for a registered node */
+	kref_get(&uvc->ref);
+	uvc->vdev_ref_held = true;
 
 	ret = device_create_file(&uvc->vdev.dev, &dev_attr_function_name);
 	if (ret < 0) {
@@ -614,6 +639,22 @@ uvc_function_bind(struct usb_configuration *c, struct usb_function *f)
 
 	uvcg_info(f, "%s()\n", __func__);
 	mutex_lock(&uvc->lock);
+	/*
+	 * configfs reuses this struct uvc_device across a UDC unbind and bind.
+	 * A node that is still open after the bounded wait in uvc_unbind()
+	 * owns the video_device, which uvc_register_video() would clear.
+	 */
+	if (uvc->vdev_ref_held) {
+		mutex_unlock(&uvc->lock);
+		uvcg_err(f, "previous video node still open, cannot bind\n");
+		/*
+		 * usb_add_function() deactivated the gadget before calling
+		 * bind and does not undo that when bind fails.
+		 */
+		if (f->bind_deactivated)
+			usb_function_activate(f);
+		return -EBUSY;
+	}
 	uvc->func_unbound = false;
 	mutex_unlock(&uvc->lock);
 
@@ -903,7 +944,7 @@ static void uvc_free(struct usb_function *f)
 					       func_inst);
 	config_item_put(&uvc->header->item);
 	--opts->refcnt;
-	kfree(uvc);
+	kref_put(&uvc->ref, uvc_release);
 }
 
 static void uvc_unbind(struct usb_configuration *c, struct usb_function *f)
@@ -912,7 +953,7 @@ static void uvc_unbind(struct usb_configuration *c, struct usb_function *f)
 	struct usb_composite_dev *cdev = c->cdev;
 	struct uvc_device *uvc = to_uvc(f);
 	long wait_ret = 1;
-	bool connected;
+	bool connected, timed_out;
 
 	uvcg_info(f, "%s\n", __func__);
 	mutex_lock(&uvc->lock);
@@ -952,9 +993,23 @@ static void uvc_unbind(struct usb_configuration *c, struct usb_function *f)
 		uvcg_dbg(f, "done waiting for release with ret: %ld\n", wait_ret);
 	}
 
-	/* Wait for the video device to be released */
-	wait_for_completion(&vdev_release_done);
+	/*
+	 * Wait for the video device to be released, but not forever: a hung
+	 * application would block the UDC write (gi->lock, udc_lock) for good.
+	 * On timeout the late release finds vdev_release_done cleared and only
+	 * drops its reference on uvc; the ioctls of the open file return
+	 * -ENODEV because the node is unregistered.
+	 */
+	timed_out = !wait_for_completion_timeout(&vdev_release_done,
+						 msecs_to_jiffies(5000));
+	mutex_lock(&uvc->lock);
+	if (timed_out)
+		timed_out = !try_wait_for_completion(&vdev_release_done);
 	uvc->vdev_release_done = NULL;
+	mutex_unlock(&uvc->lock);
+	if (timed_out)
+		uvcg_warn(f, "%s: video node still open after 5 s, not waiting for its release\n",
+			  __func__);
 
 	usb_ep_free_request(cdev->gadget->ep0, uvc->control_req);
 	kfree(uvc->control_buf);
@@ -973,6 +1028,7 @@ static struct usb_function *uvc_alloc(struct usb_function_instance *fi)
 	if (uvc == NULL)
 		return ERR_PTR(-ENOMEM);
 
+	kref_init(&uvc->ref);
 	mutex_init(&uvc->video.mutex);
 	mutex_init(&uvc->lock);
 	uvc->func_unbound = true;
