@@ -956,6 +956,7 @@ static struct usb_function *uvc_alloc(struct usb_function_instance *fi)
 	uvc->header = to_uvcg_streaming_header(h);
 	if (!uvc->header->linked) {
 		mutex_unlock(&opts->lock);
+		config_item_put(h);
 		kfree(uvc);
 		return ERR_PTR(-EBUSY);
 	}
