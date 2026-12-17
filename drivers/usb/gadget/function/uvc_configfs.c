@@ -1961,6 +1961,8 @@ static ssize_t uvcg_framebased_guid_format_store(struct config_item *item,
 	struct f_uvc_opts *opts;
 	struct config_item *opts_item;
 	struct mutex *su_mutex = &ch->fmt.group.cg_subsys->su_mutex;
+	const struct uvc_format_desc *format;
+	u8 tmpguidFormat[sizeof(ch->desc.guidFormat)];
 	int ret;
 
 	mutex_lock(su_mutex); /* for navigating configfs hierarchy */
@@ -1974,8 +1976,17 @@ static ssize_t uvcg_framebased_guid_format_store(struct config_item *item,
 		goto end;
 	}
 
-	memcpy(ch->desc.guidFormat, page,
-			min(sizeof(ch->desc.guidFormat), len));
+	memcpy(tmpguidFormat, page,
+	       min(sizeof(tmpguidFormat), len));
+
+	format = uvc_format_by_guid(tmpguidFormat);
+	if (!format) {
+		ret = -EINVAL;
+		goto end;
+	}
+
+	memcpy(ch->desc.guidFormat, tmpguidFormat,
+	       min(sizeof(ch->desc.guidFormat), len));
 	ret = sizeof(ch->desc.guidFormat);
 
 end:
@@ -2049,6 +2060,7 @@ static struct config_group *uvcg_framebased_make(struct config_group *group,
 	h->desc.bCopyProtect            = 0;
 	h->desc.bVariableSize           = 1;
 
+	INIT_LIST_HEAD(&h->fmt.frames);
 	h->fmt.type = UVCG_FRAMEBASED;
 	config_group_init_type_name(&h->fmt.group, name,
 			&uvcg_framebased_type);
