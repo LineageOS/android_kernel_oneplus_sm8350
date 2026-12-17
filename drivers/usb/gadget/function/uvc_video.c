@@ -234,6 +234,14 @@ uvc_video_complete(struct usb_ep *ep, struct usb_request *req)
 	case 0:
 		break;
 
+	case -EXDEV:
+		/*
+		 * Missed isochronous interval: only this request's data is
+		 * lost. Keep the stream going instead of cancelling the queue.
+		 */
+		uvcg_dbg(&video->uvc->func, "VS request missed xfer.\n");
+		break;
+
 	case -ESHUTDOWN:	/* disconnect from host. */
 		uvcg_dbg(&video->uvc->func, "VS request cancelled.\n");
 		uvcg_queue_cancel(queue, 1);
@@ -249,12 +257,20 @@ uvc_video_complete(struct usb_ep *ep, struct usb_request *req)
 
 	spin_lock_irqsave(&video->queue.irqlock, flags);
 	buf = uvcg_queue_head(&video->queue);
-	if (buf == NULL) {
+	if (buf) {
+		video->encode(req, video, buf);
+	} else if (READ_ONCE(video->streaming) && !video->max_payload_size &&
+		   !(queue->flags & UVC_QUEUE_DISCONNECTED)) {
+		/*
+		 * No video buffer: send a zero-length request so the
+		 * isochronous stream keeps its cadence (no missed intervals
+		 * and no transfer restart between frames).
+		 */
+		req->length = 0;
+	} else {
 		spin_unlock_irqrestore(&video->queue.irqlock, flags);
 		goto requeue;
 	}
-
-	video->encode(req, video, buf);
 
 	ret = uvcg_video_ep_queue(video, req);
 	spin_unlock_irqrestore(&video->queue.irqlock, flags);
@@ -417,6 +433,12 @@ int uvcg_video_enable(struct uvc_video *video, int enable)
 
 	if (!enable) {
 		/*
+		 * No more zero-length requests. One already past the check
+		 * is queued once more; the wait below covers it.
+		 */
+		WRITE_ONCE(video->streaming, false);
+
+		/*
 		 * Return the queued buffers first: a request that completes
 		 * while the stop runs then finds no buffer and is not queued
 		 * again.
@@ -502,6 +524,7 @@ int uvcg_video_enable(struct uvc_video *video, int enable)
 	} else
 		video->encode = uvc_video_encode_isoc;
 
+	WRITE_ONCE(video->streaming, true);
 	return uvcg_video_pump(video);
 }
 

@@ -96,6 +96,7 @@ struct uvc_video {
 	unsigned int req_inflight;	/* queued to the UDC, under req_lock */
 	wait_queue_head_t req_wq;	/* woken when req_inflight drops */
 	bool leaked;			/* stop timed out, under req_lock */
+	bool streaming;			/* isoc requests may be resubmitted */
 
 	void (*encode) (struct usb_request *req, struct uvc_video *video,
 			struct uvc_buffer *buf);
