@@ -107,7 +107,7 @@ static struct uvcg_frame *find_frame_by_index(struct uvc_device *uvc,
 	struct uvcg_frame *uframe = NULL;
 
 	list_for_each_entry(format, &uvc->header->formats, entry) {
-		if (format->fmt->type != uformat->type)
+		if (format->fmt != uformat)
 			continue;
 		list_for_each_entry(frame, &format->fmt->frames, entry) {
 			if (index == frame->frm->frame.b_frame_index) {
@@ -158,7 +158,7 @@ static struct uvcg_frame *find_closest_frame_by_size(struct uvc_device *uvc,
 	maxd = (unsigned int)-1;
 
 	list_for_each_entry(format, &uvc->header->formats, entry) {
-		if (format->fmt->type != uformat->type)
+		if (format->fmt != uformat)
 			continue;
 
 		list_for_each_entry(frame, &format->fmt->frames, entry) {
