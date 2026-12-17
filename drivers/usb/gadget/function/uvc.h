@@ -93,6 +93,9 @@ struct uvc_video {
 	__u8 *req_buffer[UVC_NUM_REQUESTS];
 	struct list_head req_free;
 	spinlock_t req_lock;
+	unsigned int req_inflight;	/* queued to the UDC, under req_lock */
+	wait_queue_head_t req_wq;	/* woken when req_inflight drops */
+	bool leaked;			/* stop timed out, under req_lock */
 
 	void (*encode) (struct usb_request *req, struct uvc_video *video,
 			struct uvc_buffer *buf);
@@ -117,7 +120,7 @@ struct uvc_device {
 	enum uvc_state state;
 	struct usb_function func;
 	struct uvc_video video;
-	struct kref ref;	/* function + registered video node */
+	struct kref ref;	/* function, registered video node, leaked requests */
 	bool vdev_ref_held;
 	struct completion *vdev_release_done;
 	struct mutex lock;	/* protects func_unbound and func_connected */
@@ -171,5 +174,6 @@ extern void uvc_endpoint_stream(struct uvc_device *dev);
 
 extern void uvc_function_connect(struct uvc_device *uvc);
 extern void uvc_function_disconnect(struct uvc_device *uvc);
+void uvc_device_put(struct uvc_device *uvc);
 
 #endif /* _UVC_GADGET_H_ */

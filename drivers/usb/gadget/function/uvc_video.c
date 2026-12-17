@@ -7,6 +7,7 @@
  */
 
 #include <linux/kernel.h>
+#include <linux/module.h>
 #include <linux/device.h>
 #include <linux/errno.h>
 #include <linux/usb/ch9.h>
@@ -125,9 +126,47 @@ uvc_video_encode_isoc(struct usb_request *req, struct uvc_video *video,
  * Request handling
  */
 
+static int uvc_video_free_requests(struct uvc_video *video);
+
+/*
+ * One queued round of a request is over. A non-NULL req goes back to req_free
+ * in the same req_lock section that drops the count, so a stop that sees the
+ * count at zero may free it. The last request of a stop that timed out frees
+ * all requests here and drops the references the stop took; uvc may be freed
+ * then, so that is the last access to video.
+ */
+static void uvc_video_req_done(struct uvc_video *video, struct usb_request *req)
+{
+	unsigned long flags;
+	bool leak_done = false;
+
+	spin_lock_irqsave(&video->req_lock, flags);
+	if (req)
+		list_add_tail(&req->list, &video->req_free);
+	if (!--video->req_inflight) {
+		if (video->leaked) {
+			uvc_video_free_requests(video);
+			video->leaked = false;
+			leak_done = true;
+		}
+		wake_up(&video->req_wq);
+	}
+	spin_unlock_irqrestore(&video->req_lock, flags);
+
+	if (leak_done) {
+		uvc_device_put(video->uvc);
+		module_put(THIS_MODULE);
+	}
+}
+
 static int uvcg_video_ep_queue(struct uvc_video *video, struct usb_request *req)
 {
+	unsigned long flags;
 	int ret;
+
+	spin_lock_irqsave(&video->req_lock, flags);
+	video->req_inflight++;
+	spin_unlock_irqrestore(&video->req_lock, flags);
 
 	ret = usb_ep_queue(video->ep, req, GFP_ATOMIC);
 	if (ret < 0) {
@@ -137,6 +176,7 @@ static int uvcg_video_ep_queue(struct uvc_video *video, struct usb_request *req)
 		/* Isochronous endpoints can't be halted. */
 		if (usb_endpoint_xfer_bulk(video->ep->desc))
 			usb_ep_set_halt(video->ep);
+		uvc_video_req_done(video, NULL);
 	}
 
 	return ret;
@@ -181,6 +221,15 @@ uvc_video_complete(struct usb_ep *ep, struct usb_request *req)
 	unsigned long flags;
 	int ret;
 
+	/*
+	 * A request of a stop that timed out can come back after the UDC and
+	 * the gadget are gone, and with any status: only count it. No
+	 * uvcg_queue_cancel() (it would set UVC_QUEUE_DISCONNECTED after the
+	 * stop cleared it), no encode, no re-queue, no uvcg_*() logging.
+	 */
+	if (READ_ONCE(video->leaked))
+		goto requeue;
+
 	switch (req->status) {
 	case 0:
 		break;
@@ -215,12 +264,12 @@ uvc_video_complete(struct usb_ep *ep, struct usb_request *req)
 		goto requeue;
 	}
 
+	/* req is queued again, only the completed round is done */
+	uvc_video_req_done(video, NULL);
 	return;
 
 requeue:
-	spin_lock_irqsave(&video->req_lock, flags);
-	list_add_tail(&req->list, &video->req_free);
-	spin_unlock_irqrestore(&video->req_lock, flags);
+	uvc_video_req_done(video, req);
 }
 
 static int
@@ -252,7 +301,9 @@ uvc_video_alloc_requests(struct uvc_video *video)
 	unsigned int i;
 	int ret = -ENOMEM;
 
-	BUG_ON(video->req_size);
+	/* STREAMON without STREAMOFF, or leftovers of a timed out stop */
+	if (video->req_size)
+		return -EBUSY;
 
 	req_size = video->ep->maxpacket
 		 * max_t(unsigned int, video->ep->maxburst, 1)
@@ -311,7 +362,7 @@ int uvcg_video_pump(struct uvc_video *video)
 		 * request lock.
 		 */
 		spin_lock_irqsave(&video->req_lock, flags);
-		if (list_empty(&video->req_free)) {
+		if (list_empty(&video->req_free) || video->leaked) {
 			spin_unlock_irqrestore(&video->req_lock, flags);
 			return 0;
 		}
@@ -353,7 +404,9 @@ int uvcg_video_pump(struct uvc_video *video)
  */
 int uvcg_video_enable(struct uvc_video *video, int enable)
 {
+	unsigned long flags;
 	unsigned int i;
+	bool leak;
 	int ret;
 
 	if (video->ep == NULL) {
@@ -363,13 +416,78 @@ int uvcg_video_enable(struct uvc_video *video, int enable)
 	}
 
 	if (!enable) {
+		/*
+		 * Return the queued buffers first: a request that completes
+		 * while the stop runs then finds no buffer and is not queued
+		 * again.
+		 */
+		uvcg_queue_cancel(&video->queue, 0);
+
+		/*
+		 * An earlier stop timed out: the last completion frees the
+		 * requests. Read leaked under req_lock, so that this decision
+		 * and the reads of req[] below are ordered against that
+		 * completion.
+		 */
+		spin_lock_irqsave(&video->req_lock, flags);
+		leak = video->leaked;
+		spin_unlock_irqrestore(&video->req_lock, flags);
+
+		if (leak) {
+			uvcg_queue_enable(&video->queue, 0);
+			return 0;
+		}
+
 		for (i = 0; i < UVC_NUM_REQUESTS; ++i)
 			if (video->req[i])
 				usb_ep_dequeue(video->ep, video->req[i]);
 
+		/*
+		 * Started requests are given back later by some UDCs (dwc3:
+		 * END_TRANSFER pending), and their completion still touches
+		 * the request: do not free it before it is back.
+		 */
+		if (!wait_event_timeout(video->req_wq,
+					!READ_ONCE(video->req_inflight),
+					msecs_to_jiffies(1000))) {
+			/*
+			 * Recheck under the lock the completion path takes: the
+			 * last request may have come back just now, and only
+			 * the completion may free requests once leaked is set.
+			 */
+			spin_lock_irqsave(&video->req_lock, flags);
+			leak = video->req_inflight;
+			if (leak) {
+				video->leaked = true;
+				kref_get(&video->uvc->ref);
+				__module_get(THIS_MODULE);
+			}
+			spin_unlock_irqrestore(&video->req_lock, flags);
+
+			if (leak) {
+				/* the gadget may be gone: not uvcg_warn() */
+				dev_warn(&video->uvc->vdev.dev,
+					 "requests still queued, leaving them to the UDC\n");
+				uvcg_queue_enable(&video->queue, 0);
+				return 0;
+			}
+		}
+
 		uvc_video_free_requests(video);
 		uvcg_queue_enable(&video->queue, 0);
 		return 0;
+	}
+
+	/*
+	 * Requests of a stop that timed out are freed when the last one comes
+	 * back. The host SET_INTERFACE is still waiting for the delayed status,
+	 * so give the UDC a moment before refusing.
+	 */
+	if (READ_ONCE(video->leaked)) {
+		wait_event_timeout(video->req_wq, !READ_ONCE(video->leaked),
+				   msecs_to_jiffies(1000));
+		if (READ_ONCE(video->leaked))
+			return -EBUSY;
 	}
 
 	if ((ret = uvcg_queue_enable(&video->queue, 1)) < 0)
@@ -394,6 +512,7 @@ int uvcg_video_init(struct uvc_video *video, struct uvc_device *uvc)
 {
 	INIT_LIST_HEAD(&video->req_free);
 	spin_lock_init(&video->req_lock);
+	init_waitqueue_head(&video->req_wq);
 
 	video->uvc = uvc;
 	video->fcc = V4L2_PIX_FMT_YUYV;

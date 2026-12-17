@@ -424,6 +424,11 @@ static void uvc_release(struct kref *ref)
 	kfree(container_of(ref, struct uvc_device, ref));
 }
 
+void uvc_device_put(struct uvc_device *uvc)
+{
+	kref_put(&uvc->ref, uvc_release);
+}
+
 static void uvc_vdev_release(struct video_device *vdev)
 {
 	struct uvc_device *uvc = video_get_drvdata(vdev);
@@ -446,7 +451,7 @@ static void uvc_vdev_release(struct video_device *vdev)
 	 * after uvc_unbind() gave up waiting, so uvc must stay valid until here.
 	 */
 	if (put)
-		kref_put(&uvc->ref, uvc_release);
+		uvc_device_put(uvc);
 }
 
 static int
@@ -651,6 +656,17 @@ uvc_function_bind(struct usb_configuration *c, struct usb_function *f)
 		 * usb_add_function() deactivated the gadget before calling
 		 * bind and does not undo that when bind fails.
 		 */
+		if (f->bind_deactivated)
+			usb_function_activate(f);
+		return -EBUSY;
+	}
+	/*
+	 * Requests of a timed out stop are still out: a late completion may
+	 * run while uvcg_video_init() re-initializes the locks and lists.
+	 */
+	if (READ_ONCE(uvc->video.leaked)) {
+		mutex_unlock(&uvc->lock);
+		uvcg_err(f, "requests of the previous stream still queued, cannot bind\n");
 		if (f->bind_deactivated)
 			usb_function_activate(f);
 		return -EBUSY;
@@ -944,7 +960,7 @@ static void uvc_free(struct usb_function *f)
 					       func_inst);
 	config_item_put(&uvc->header->item);
 	--opts->refcnt;
-	kref_put(&uvc->ref, uvc_release);
+	uvc_device_put(uvc);
 }
 
 static void uvc_unbind(struct usb_configuration *c, struct usb_function *f)
