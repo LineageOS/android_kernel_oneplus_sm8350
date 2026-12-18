@@ -1,0 +1,21 @@
+{
+  "comments": [
+    {
+      "unresolved": false,
+      "key": {
+        "uuid": "51eea7b3_0cb971f9",
+        "filename": "/PATCHSET_LEVEL",
+        "patchSetId": 1
+      },
+      "lineNbr": 0,
+      "author": {
+        "id": 19979
+      },
+      "writtenOn": "2026-12-18T03:54:31Z",
+      "side": 1,
+      "message": "These belong in LineageOS/android_kernel_qcom_sm8350 and then merged into this repo",
+      "revId": "20f930651a92ce6b31feade1248ce65b1da63402",
+      "serverId": "1ec6b3db-b2c1-4fa4-84a2-4c7efe89ba71"
+    }
+  ]
+}
