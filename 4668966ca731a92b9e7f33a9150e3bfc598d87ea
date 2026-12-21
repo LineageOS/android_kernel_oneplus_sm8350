@@ -33,6 +33,23 @@
       "message": "Comment removed by: Michael Bestas; Reason: Spam",
       "revId": "4668966ca731a92b9e7f33a9150e3bfc598d87ea",
       "serverId": "1ec6b3db-b2c1-4fa4-84a2-4c7efe89ba71"
+    },
+    {
+      "unresolved": false,
+      "key": {
+        "uuid": "8e6212d0_8fa17aad",
+        "filename": "/PATCHSET_LEVEL",
+        "patchSetId": 1
+      },
+      "lineNbr": 0,
+      "author": {
+        "id": 39112
+      },
+      "writtenOn": "2026-12-21T16:20:18Z",
+      "side": 1,
+      "message": "Comment removed by: Michael Bestas; Reason: Spam",
+      "revId": "4668966ca731a92b9e7f33a9150e3bfc598d87ea",
+      "serverId": "1ec6b3db-b2c1-4fa4-84a2-4c7efe89ba71"
     }
   ]
 }
